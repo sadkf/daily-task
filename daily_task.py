@@ -1,0 +1,620 @@
+#!/usr/bin/env python3
+"""Daily tasks: SQLite state, tagged Markdown checkboxes, optional fzf UI."""
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+from contextlib import closing
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+STATE = Path(
+    os.environ.get("DAILY_TASK_STATE", Path.home() / ".local/share/daily-task")
+).expanduser()
+ROOT = Path(
+    os.environ.get("DAILY_TASK_ROOT")
+    or (
+        (STATE / "root").read_text().strip()
+        if (STATE / "root").is_file()
+        else Path.home() / "Daily"
+    )
+).expanduser()
+HEADER = "## 待办 <!-- daily-task -->"
+BOX = re.compile(
+    r"^[ \t]*[-*+] +\[([ xX])\][ \t]+(.*?)[ \t]*<!-- daily-(task|check|progress):(\d+) -->[ \t]*\r?$",
+    re.M,
+)
+LABEL = {
+    "running": "▶ 进行中",
+    "ready": "○ 待办",
+    "blocked": "⊘ 阻塞",
+    "sleep": "z 休眠",
+    "done": "✓ 完成",
+}
+
+
+@dataclass
+class Item:
+    title: str
+    since: str
+    state: str = "ready"
+    reason: str = ""
+    due: str = ""
+    last_day: str = ""
+    deps: list = field(default_factory=list)
+    long_term: bool = False
+    parent: int = 0
+    progress: list = field(default_factory=list)
+
+    @property
+    def done(self):
+        return self.state == "done"
+
+    def detail(self):
+        if self.deps:
+            return "等待 " + ", ".join(f"#{n}" for n in self.deps)
+        suffix = ("唤醒" if self.state == "sleep" else "跟进") if self.due else ""
+        return " ".join(filter(None, [self.reason, self.due, suffix]))
+
+
+def read_day(path):
+    if path.is_symlink():
+        raise ValueError(f"日记是符号链接，已跳过：{path}")
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def save(path, previous, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+    try:
+        tmp.write_bytes(text.encode())
+        if previous is not None:
+            tmp.chmod(stat.S_IMODE(path.stat().st_mode))
+        if read_day(path) != previous:
+            raise ValueError("日记刚被其他程序修改，请保存后重试。")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def deadline(value, today):
+    value = value.strip()
+    m = re.fullmatch(r"(\d+)(?:d|天)", value)
+    week = re.fullmatch(
+        r"(下下|下|本|这)?(?:周|星期|礼拜)([一二三四五六日天1-7])", value
+    )
+    if m:
+        day = today + timedelta(days=int(m[1]))
+    elif value in ("明天", "后天"):
+        day = today + timedelta(days=1 if value == "明天" else 2)
+    elif week:
+        weekday = (
+            int(week[2]) - 1
+            if week[2].isdigit()
+            else "一二三四五六日".index(week[2].replace("天", "日"))
+        )
+        day = today + timedelta(
+            days=weekday - today.weekday() + 7 * {"下": 1, "下下": 2}.get(week[1], 0)
+        )
+    else:
+        day = date.fromisoformat(value)
+    if day <= today:
+        raise ValueError("请选择未来日期：明天、3d、下周一或 YYYY-MM-DD")
+    return day.isoformat()
+
+
+def clean(value):
+    value = value.strip()
+    if not value or not value.isprintable() or "<!-- daily-" in value:
+        raise ValueError("请输入一行非空内容。")
+    return value
+
+
+def render(text, items, key, finished):
+    nl = "\r\n" if "\r\n" in text else "\n"
+    pending = {}
+    parents = {t.parent for t in items.values() if t.parent and not t.done}
+    for n, t in items.items():
+        if (
+            t.parent
+            and items[t.parent].state not in ("ready", "running")
+            and n not in finished
+        ):
+            continue
+        if t.state in ("ready", "running") or n in finished:
+            if not t.long_term:
+                pending["task", n] = t.title
+            elif n not in parents:
+                pending["progress", n] = t.title
+        elif t.state == "blocked" and t.due and t.due <= key:
+            pending["check", n] = f"跟进：{t.title}（{t.reason}）"
+    lines = []
+    for line in text.splitlines(keepends=True):
+        m = BOX.fullmatch(line.removesuffix("\n"))
+        if not m or int(m[4]) not in items:
+            lines.append(line)
+            continue
+        kind, n = m[3], int(m[4])
+        if kind == "progress" and not items[n].long_term:
+            continue
+        title = pending.pop((kind, n), None)
+        # A checked progress row is still today's editable copy. Keep the
+        # checkbox but publish the new title before the next import.
+        if kind != "check":
+            line = line[: m.start(2)] + items[n].title + line[m.end(2) :]
+        if m[1] != " ":
+            lines.append(line)
+        elif (kind == "task" and items[n].done) or (
+            kind == "progress" and (items[n].done or key in items[n].progress)
+        ):
+            lines.append(line.replace("[ ]", "[x]", 1))
+        elif title is not None:
+            lines.append(
+                line[: m.start(2)] + title + line[m.end(2) :]
+                if kind == "check"
+                else line
+            )
+    new = [
+        f"- [{'x' if n in finished or (kind == 'progress' and key in items[n].progress) else ' '}] {title} <!-- daily-{kind}:{n} -->{nl}"
+        for (kind, n), title in pending.items()
+    ]
+    pos = next(
+        (i for i, line in enumerate(lines) if line.rstrip("\r\n") == HEADER), None
+    )
+    if new:
+        if pos is None:
+            if lines and not lines[-1].endswith("\n"):
+                lines[-1] += nl
+            if lines and lines[-1].strip():
+                lines.append(nl)
+            pos = len(lines)
+            lines.append(HEADER + nl)
+        while pos + 1 < len(lines) and BOX.match(lines[pos + 1]):
+            pos += 1
+        if not lines[pos].endswith("\n"):
+            lines[pos] += nl
+        lines[pos + 1 : pos + 1] = new
+    elif pos is not None and not any(BOX.match(line) for line in lines):
+        lines.pop(pos)
+    # Move only our tagged project rows; leave freeform notes and ordinary tasks alone.
+    long_header = "## 长期推进 <!-- daily-long -->"
+    groups = {}
+    ordinary = []
+    for line in lines:
+        if line.rstrip("\r\n") == long_header or re.fullmatch(
+            r"### .* <!-- daily-group:\d+ -->", line.rstrip("\r\n")
+        ):
+            continue
+        m = BOX.match(line)
+        if m and int(m[4]) in items and (m[3] == "progress" or items[int(m[4])].parent):
+            groups.setdefault(items[int(m[4])].parent, []).append(
+                line.rstrip("\r\n") + nl
+            )
+        else:
+            ordinary.append(line)
+    if not any(BOX.match(line) for line in ordinary):
+        ordinary = [line for line in ordinary if line.rstrip("\r\n") != HEADER]
+    if groups:
+        if ordinary and not ordinary[-1].endswith("\n"):
+            ordinary.append(nl)
+        ordinary.append(long_header + nl)
+        for line in groups.pop(0, []):
+            n = int(BOX.match(line)[4])
+            if n not in groups and items[n].long_term:
+                ordinary.append(line)
+        for parent, children in groups.items():
+            ordinary.append(
+                f"### {items[parent].title} <!-- daily-group:{parent} -->{nl}"
+            )
+            ordinary.extend(children)
+    return "".join(ordinary)
+
+
+def update(
+    root,
+    today,
+    *,
+    add=None,
+    complete=(),
+    action=None,
+    number=None,
+    value="",
+    check="",
+    deps=(),
+    state=None,
+    long_term=False,
+    parent=0,
+):
+    state = state or root / ".task-state"
+    state.mkdir(parents=True, mode=0o700, exist_ok=True)
+    key = today.isoformat()
+    path = root / today.strftime("%Y/%m") / (key + ".md")
+    with (
+        (state / "lock").open("a") as lock,
+        closing(sqlite3.connect(state / "tasks.db")) as db,
+        db,
+    ):
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, data TEXT NOT NULL)"
+        )
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS events(id INTEGER, time TEXT, note TEXT)"
+        )
+        old = dict(db.execute("SELECT id,data FROM tasks ORDER BY id"))
+        items = {n: Item(**json.loads(data)) for n, data in old.items()}
+        previous = read_day(path)
+        text = (previous or b"").decode()
+        stamp = key + datetime.now().strftime(" %H:%M")
+
+        def log(n, msg):
+            db.execute("INSERT INTO events VALUES(?,?,?)", (n, stamp, msg))
+
+        def get(n):
+            if n not in items:
+                raise ValueError(f"没有任务 #{n}，用 task 查看编号。")
+            return items[n]
+
+        def advance(n, when, note=""):
+            t = get(n)
+            if when not in t.progress or note:
+                if when not in t.progress:
+                    t.progress.append(when)
+                db.execute(
+                    "INSERT INTO events VALUES(?,?,?)",
+                    (n, stamp if when == key else when, "推进 " + note),
+                )
+
+        def change(n, status, reason="", due="", waiting=()):
+            t = get(n)
+            t.state, t.reason, t.due, t.deps = status, reason, due, list(waiting)
+            log(n, (LABEL[status] + " " + t.detail()).strip())
+
+        # Import v1 tasks and edits from the latest published copy, including
+        # changes saved just before midnight. Older copies can only mark done.
+        days = sorted(p for p in root.glob("????/??/????-??-??.md") if p < path)
+        for day in [*days, path]:
+            raw = previous if day == path else read_day(day)
+            if not raw or b"<!-- daily-" not in raw:
+                continue
+            for m in BOX.finditer(raw.decode()):
+                tick, title, kind, num = m.groups()
+                n = int(num)
+                if kind == "check":
+                    t = items.get(n)
+                    if (
+                        tick != " "
+                        and t
+                        and t.state == "blocked"
+                        and t.due
+                        and t.due <= day.stem
+                    ):
+                        t.due = ""
+                        log(n, "已跟进，仍阻塞")
+                    continue
+                if n not in items:
+                    items[n] = Item(
+                        title.strip(), day.stem, long_term=kind == "progress"
+                    )
+                    log(n, "从日记导入")
+                t = items[n]
+                if kind == "progress" and not t.long_term:
+                    continue
+                if day.stem >= t.last_day and title.strip():
+                    t.title = title.strip()
+                    t.last_day = day.stem
+                if tick != " " and not t.done:
+                    if kind == "progress" or t.long_term:
+                        advance(n, day.stem)
+                    else:
+                        change(n, "done")
+                        if t.parent:
+                            advance(t.parent, day.stem)
+
+        if add is not None:
+            title = clean(add)
+            if parent and (not get(parent).long_term or get(parent).done or long_term):
+                raise ValueError("请选择未结束的长期任务。")
+            existing = next(
+                (
+                    i
+                    for i, t in items.items()
+                    if not t.done and t.title == title and t.parent == parent
+                ),
+                None,
+            )
+            if existing and long_term and not items[existing].long_term:
+                raise ValueError(f"已有同名短期任务，可用 task long {existing} 转换。")
+            if existing is None:
+                n = max(items, default=0) + 1
+                items[n] = Item(title, key, long_term=long_term, parent=parent)
+                log(n, "创建 " + title)
+        finished = set()
+        for n in complete:
+            if not get(n).done:
+                if any(
+                    child.parent == n and not child.done and i not in complete
+                    for i, child in items.items()
+                ):
+                    raise ValueError("请先完成未结束的子任务。")
+                change(n, "done")
+                if items[n].parent:
+                    advance(items[n].parent, key)
+                finished.add(n)
+
+        if action:
+            t = get(number)
+            if t.done:
+                raise ValueError("任务已完成。")
+            if action == "long":
+                if t.parent:
+                    raise ValueError("子任务不能再分层。")
+                t.long_term = True
+                log(number, "转为长期任务")
+            elif action == "short":
+                if any(child.parent == number for child in items.values()):
+                    raise ValueError("已有子任务，不能转为短期。")
+                t.long_term = False
+                log(number, "转为短期任务")
+            elif action == "progress":
+                if not t.long_term:
+                    raise ValueError("只有长期任务可以记录推进。")
+                advance(number, key, clean(value) if value else "")
+            elif action == "wait":
+                waiting = [n for n in dict.fromkeys(deps) if not get(n).done]
+                stack, seen = waiting.copy(), set()
+                while stack:
+                    n = stack.pop()
+                    if n == number or get(n).parent == number or t.parent == n:
+                        raise ValueError("不能等待自己或形成循环依赖。")
+                    if n not in seen:
+                        seen.add(n)
+                        stack.extend(get(n).deps)
+                change(number, "blocked" if waiting else "ready", waiting=waiting)
+            elif action == "sleep":
+                change(number, "sleep", due=deadline(value, today))
+            elif action == "block":
+                change(
+                    number,
+                    "blocked",
+                    clean(value),
+                    deadline(check, today) if check else "",
+                )
+            elif action == "edit":
+                t.title = clean(value)
+                log(number, "改名 " + t.title)
+            elif action == "wake":
+                change(number, "ready")
+            elif action == "start":
+                if t.state not in ("ready", "running"):
+                    raise ValueError("任务仍在等待，先用 task wake 手动解除。")
+                change(number, "running")
+            else:
+                raise ValueError("未知操作")
+        for n, t in items.items():
+            if t.state == "sleep" and t.due <= key:
+                change(n, "ready")
+            if t.deps:
+                t.deps = [dep for dep in t.deps if not get(dep).done]
+                if not t.deps:
+                    change(n, "ready")
+            if (
+                t.state in ("ready", "running")
+                or n in finished
+                or (action == "edit" and n == number)
+            ):
+                t.last_day = key
+            data = json.dumps(vars(t), ensure_ascii=False)
+            if data != old.get(n):
+                db.execute("INSERT OR REPLACE INTO tasks VALUES(?,?)", (n, data))
+        result = render(text, items, key, finished)
+        if result != text:
+            save(path, previous, result)
+        return items
+
+
+def sync(**kwargs):
+    return update(ROOT, date.today(), state=STATE, **kwargs)
+
+
+def row(n, t, items=None):
+    kind = f"└ #{t.parent}" if t.parent else "长期" if t.long_term else "短期"
+    details = [t.detail()]
+    if t.long_term:
+        if date.today().isoformat() in t.progress:
+            details.append("今日已推进")
+        if items:
+            children = [x for x in items.values() if x.parent == n]
+            if children:
+                details.append(
+                    f"子任务 {sum(x.done for x in children)}/{len(children)}"
+                )
+    return f"{n:>3}  {kind}  {LABEL[t.state]}  {t.title}" + "".join(
+        "  · " + d for d in details if d
+    )
+
+
+def rows(items, show_all=False):
+    for status in LABEL:
+        for n, t in items.items():
+            if not t.parent and t.state == status and (show_all or not t.done):
+                yield row(n, t, items)
+                for i, child in items.items():
+                    if child.parent == n and (show_all or not child.done):
+                        yield row(i, child)
+
+
+def pick(choices, prompt, multi=False):
+    cmd = [
+        "fzf",
+        "--height=60%",
+        "--reverse",
+        "--prompt=" + prompt + " › ",
+        "--no-multi",
+    ]
+    if multi:
+        cmd += ["--multi", "--header=Tab 多选 · Enter 完成 · Esc 取消"]
+    result = subprocess.run(
+        cmd, input="\n".join(choices), text=True, stdout=subprocess.PIPE
+    )
+    if result.returncode in (1, 130):
+        return []
+    result.check_returncode()
+    return result.stdout.splitlines()
+
+
+def show(n, items):
+    if n not in items:
+        raise ValueError(f"没有任务 #{n}")
+    t = items[n]
+    print(row(n, t, items), " · 创建于", t.since)
+    if t.long_term:
+        print(f"累计推进 {len(t.progress)} 天")
+        for i, child in items.items():
+            if child.parent == n:
+                print(row(i, child))
+    with closing(sqlite3.connect(STATE / "tasks.db")) as db:
+        for stamp, msg in db.execute(
+            "SELECT time,note FROM events WHERE id=? ORDER BY rowid", (n,)
+        ):
+            print("  ", stamp, msg)
+
+
+def ui():
+    from task_ui import run
+
+    run(sync, STATE, LABEL)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="task",
+        description="直接运行打开 TUI。Daily 勾选短期即完成，长期只记今日推进。",
+        epilog="示例：task add -l 学英语  |  task add -p 1 复习词汇  |  task log 1 完成第一课",
+    )
+    sub = parser.add_subparsers(dest="cmd", metavar="命令")
+    add = sub.add_parser(
+        "add", aliases=["a"], help="新增短期任务；-l 长期，-p 编号 添加子任务"
+    )
+    kind = add.add_mutually_exclusive_group()
+    kind.add_argument(
+        "-l", "--long", dest="long_term", action="store_true", help="新建长期任务"
+    )
+    kind.add_argument("-p", "--parent", type=int, metavar="编号", help="指定长期父任务")
+    add.add_argument("title", nargs="*", metavar="标题")
+    for cmd, desc in [
+        ("long", "转为长期任务"),
+        ("short", "转为短期任务"),
+        ("log", "记录今日推进，内容可省略"),
+    ]:
+        p = sub.add_parser(cmd, help=desc)
+        p.add_argument("number", type=int)
+        if cmd == "log":
+            p.add_argument("value", nargs="*", metavar="进展")
+    sub.add_parser("list", aliases=["ls"], help="查看任务，-a 包含已完成").add_argument(
+        "-a", "--all", action="store_true"
+    )
+    sub.add_parser(
+        "done", aliases=["d"], help="完成任务（长期将正式结束），不传编号则交互多选"
+    ).add_argument("ids", type=int, nargs="*")
+    sub.add_parser("ui", help="交互管理任务")
+    sub.add_parser("gui", help="打开 macOS 桌面应用")
+    sub.add_parser("sync", help="同步 Daily")
+    for cmd, desc in [
+        ("start", "开始"),
+        ("wake", "唤醒并清除等待"),
+        ("show", "详情与历史"),
+        ("edit", "改名"),
+        ("block", "阻塞，可用 --check 3d 提醒跟进"),
+        ("sleep", "休眠到指定日期"),
+        ("wait", "等待一个或多个任务完成"),
+    ]:
+        p = sub.add_parser(cmd, help=desc)
+        p.add_argument("number", type=int)
+        if cmd in ("block", "edit"):
+            p.add_argument("value", nargs="+", metavar="内容")
+        if cmd == "block":
+            p.add_argument("--check", metavar="日期", default="")
+        if cmd == "sleep":
+            p.add_argument("value", metavar="日期")
+        if cmd == "wait":
+            p.add_argument("deps", type=int, nargs="+", metavar="前置编号")
+    args = vars(parser.parse_args())
+    cmd = args.pop("cmd")
+    try:
+        if cmd == "gui":
+            return subprocess.call(
+                ["open", str(Path.home() / "Applications/Daily Task.app")]
+            )
+        if cmd == "ui" or (cmd is None and sys.stdin.isatty() and sys.stdout.isatty()):
+            ui()
+        elif cmd in ("add", "a"):
+            title = clean(
+                " ".join(args["title"]) if args["title"] else input("新待办 › ")
+            )
+            parent = args["parent"]
+            if parent is not None and parent <= 0:
+                raise ValueError("父任务编号必须是正整数。")
+            items = sync(add=title, parent=parent or 0, long_term=args["long_term"])
+            print(
+                next(
+                    row(n, t, items)
+                    for n, t in items.items()
+                    if not t.done and t.title == title and t.parent == (parent or 0)
+                )
+            )
+        elif cmd in ("done", "d"):
+            ids = args["ids"]
+            if not ids:
+                choices = list(rows(sync()))
+                if not choices:
+                    print("没有未完成的任务。")
+                    return 0
+                ids = [int(s.split()[0]) for s in pick(choices, "完成", True)]
+            if ids:
+                items = sync(complete=ids)
+                for n in dict.fromkeys(ids):
+                    print(row(n, items[n]))
+        elif cmd == "show":
+            show(args["number"], sync())
+        elif cmd in (None, "ls", "list", "sync"):
+            items = sync()
+            if cmd != "sync":
+                print(
+                    "\n".join(rows(items, args.get("all")))
+                    or "暂无待办 · task add 任务内容"
+                )
+        else:
+            if isinstance(args.get("value"), list):
+                args["value"] = " ".join(args["value"])
+            items = sync(action="progress" if cmd == "log" else cmd, **args)
+            n = args["number"]
+            print(row(n, items[n], items))
+        return 0
+    except (
+        OSError,
+        ValueError,
+        OverflowError,
+        sqlite3.Error,
+        subprocess.CalledProcessError,
+    ) as error:
+        print(f"task: {error}", file=sys.stderr)
+        return 1
+    except (KeyboardInterrupt, EOFError):
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

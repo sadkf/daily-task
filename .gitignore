@@ -1,0 +1,11 @@
+__pycache__/
+.venv/
+.ruff_cache/
+*.pyc
+.DS_Store
+*.db*
+*.sqlite*
+*.log
+*.app/
+.env*
+Daily/
