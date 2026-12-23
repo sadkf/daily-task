@@ -30,6 +30,7 @@ KEYS = {
     "z": "sleep",
     "w": "wake",
     "t": "wait",
+    "m": "alarm",
     "h": "history",
 }
 HELP = [
@@ -38,6 +39,7 @@ HELP = [
     "l  记录进展     c  添加子任务",
     "s  开始     e  改名     h  历史",
     "b  阻塞     z  休眠     w  唤醒",
+    "m  设置、修改或关闭闹铃",
     "t  设置依赖     d  完成或结束",
     "j / k  移动     Enter  菜单     Esc  返回",
 ]
@@ -215,6 +217,7 @@ class Browser:
             ("block", "阻塞 · 等外部条件"),
             ("sleep", "休眠 · 选择日期"),
             ("wait", "等待其他任务"),
+            ("alarm", "闹铃 · " + (t.alarm or "未设置") + "  [m]"),
             ("edit", "修改标题"),
             ("history", "查看历史"),
         ]
@@ -237,6 +240,18 @@ class Browser:
         )
         if op not in dict(choices):
             raise ValueError("当前任务不支持这个操作，按回车查看可用操作。")
+        if op == "alarm":
+            choices = [("custom", "输入时间…")] + [
+                (s, s) for s in ("08:00", "09:00", "12:00", "18:00", "21:00")
+            ]
+            if t.alarm:
+                choices.append(("off", "关闭闹铃"))
+            value = self.menu(
+                "闹铃 · " + t.title, choices, hint="只在可执行日响铃 · 已完成或已打卡自动跳过"
+            )
+            if value == "custom":
+                value = self.ask("本地时间，例如 08:30 或 1830", t.alarm)
+            return self.sync(action="alarm", number=n, value=value)
         if op == "history":
             return self.history(n, t)
         if op == "done":

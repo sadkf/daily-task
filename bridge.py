@@ -24,6 +24,7 @@ def snapshot(request):
             detail=t.detail(),
             parent=t.parent,
             project=t.long_term,
+            alarm=t.alarm,
             rule=t.repeat,
             scheduled=t.scheduled(),
             stats=t.stats() if t.repeat else "",

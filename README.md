@@ -43,6 +43,16 @@ task
 
 **长期任务用 `log` 打卡，`done` 会正式结束。** 有未完成子任务时不能结束父任务。子任务完成会记作父任务当天的推进。等待多个任务时，全部完成后才解除等待。手动唤醒会清除原有等待条件。日期支持明天、3天、下周一、YYYY-MM-DD 等。
 
+## 任务闹铃（macOS）
+
+运行 `python3 install.py --gui --schedule` 安装或更新桌面版和后台调度。旧版用户更新前请退出旧窗口。每个任务可设一个本地时间，默认关闭。
+
+- 终端选中任务按 `m`，可选预设时间、自定义或关闭。桌面版用铃铛按钮或 `⌘T`，新建任务时也可以开启。
+- `task alarm 2 08:30` 设置或修改，`task alarm 2 off` 关闭。也可以直接 `task add -p 1 -r 工作日 --alarm 08:30 背单词`。
+- 短期任务在完成前每天提醒；长期项目当天推进后跳过；周期打卡只在计划日提醒。已完成、已打卡、阻塞、休眠、父任务暂停都不会响。请先保存 Markdown，调度器会在响铃前读取勾选状态。
+- 同一分钟的提醒合并，播放约 10 秒系统 Glass 声音。可选 `brew install alerter` 支持点通知停止，否则使用系统通知。仅停止响铃不等于完成任务。通知会展示任务标题，请按需调整锁屏通知隐私。
+- 无需保持 GUI 打开。LaunchAgent 每分钟检查一次，依赖已登录的 macOS 用户会话，不会主动唤醒电脑；同日错过不足 5 分钟可补响。超过时间、跨日或已跳过的提醒不补响。音量和通知显示受系统设置影响。不会写入手机或系统日历。
+
 ## 周期打卡
 
 - **独立打卡**：终端按 `a` 选「独立打卡」，或桌面按 `⌘N` 选「周期打卡」。
@@ -70,6 +80,6 @@ task stop 3          # 永久结束，保留记录
 
 ## 卸载
 
-如果启用了定时同步，先运行 `launchctl bootout gui/$(id -u)/io.local.daily-task`，再移除 `~/Library/LaunchAgents/io.local.daily-task.plist`。确认路径是本工具后，删除 `~/.local/bin/task` 与 `~/Applications/Daily Task.app`。卸载不需要删除数据库和日记。
+如果启用了定时同步，先运行 `launchctl bootout gui/$(id -u)/io.local.daily-task` 和 `launchctl bootout gui/$(id -u)/io.local.daily-task.alarms`，再移除 `~/Library/LaunchAgents/` 下对应的 `io.local.daily-task.plist` 和 `io.local.daily-task.alarms.plist`。确认路径是本工具后，删除 `~/.local/bin/task` 与 `~/Applications/Daily Task.app`。卸载不需要删除数据库和日记。
 
 MIT License

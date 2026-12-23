@@ -23,10 +23,7 @@ def build_app():
     APP.parent.mkdir(exist_ok=True)
     if APP.exists():
         with (APP / "Contents/Info.plist").open("rb") as f:
-            if (
-                plistlib.load(f).get("CFBundleIdentifier")
-                != "io.github.sadkf.daily-task"
-            ):
+            if plistlib.load(f).get("CFBundleIdentifier") != "io.github.sadkf.daily-task":
                 raise SystemExit("Refusing to overwrite a different application")
     with tempfile.TemporaryDirectory(dir=APP.parent) as tmp:
         stage = Path(tmp) / APP.name
@@ -41,9 +38,7 @@ def build_app():
         icons = Path(tmp) / "App.iconset"
         icons.mkdir()
         subprocess.run(["swift", SRC / "Icon.swift", icons], check=True)
-        subprocess.run(
-            ["iconutil", "-c", "icns", icons, "-o", res / "App.icns"], check=True
-        )
+        subprocess.run(["iconutil", "-c", "icns", icons, "-o", res / "App.icns"], check=True)
         subprocess.run(
             [
                 "swiftc",
@@ -62,8 +57,8 @@ def build_app():
             CFBundleName="Daily Task",
             CFBundleIconFile="App",
             CFBundlePackageType="APPL",
-            CFBundleVersion="2",
-            CFBundleShortVersionString="1.1.0",
+            CFBundleVersion="3",
+            CFBundleShortVersionString="1.2.0",
             LSMinimumSystemVersion="14.0",
             NSHighResolutionCapable=True,
         )
@@ -81,16 +76,21 @@ def build_app():
             raise
 
 
-def schedule():
+def schedule(alarms=False):
     agents = HOME / "Library/LaunchAgents"
     agents.mkdir(parents=True, exist_ok=True)
-    path = agents / (LABEL + ".plist")
+    label = LABEL + ".alarms" if alarms else LABEL
+    path = agents / (label + ".plist")
     config = dict(
-        Label=LABEL,
-        ProgramArguments=[str(BIN), "sync"],
+        Label=label,
+        ProgramArguments=[sys.executable, "-B", str(SRC / "alarms.py")]
+        if alarms
+        else [str(BIN), "sync"],
         RunAtLoad=True,
-        StartCalendarInterval=dict(Hour=0, Minute=1),
-        StandardErrorPath=str(STATE / "error.log"),
+        StartCalendarInterval=[{"Minute": i} for i in range(60)]
+        if alarms
+        else dict(Hour=0, Minute=1),
+        StandardErrorPath=str(STATE / ("alarm-error.log" if alarms else "error.log")),
     )
     domain = f"gui/{os.getuid()}"
     if path.exists():
@@ -102,20 +102,15 @@ def schedule():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gui", action="store_true", help="build macOS app")
-    parser.add_argument(
-        "--schedule", action="store_true", help="install daily launch agent"
-    )
-    parser.add_argument(
-        "--root", type=Path, help="directory containing YYYY/MM/YYYY-MM-DD.md"
-    )
+    parser.add_argument("--schedule", action="store_true", help="install daily launch agent")
+    parser.add_argument("--root", type=Path, help="directory containing YYYY/MM/YYYY-MM-DD.md")
     args = parser.parse_args()
     if sys.version_info < (3, 10):
         parser.error("Python 3.10+ required")
     if (args.gui or args.schedule) and sys.platform != "darwin":
         parser.error("GUI and launchd require macOS")
     if BIN.is_symlink() or (
-        BIN.exists()
-        and not BIN.read_bytes().startswith(b"#!/bin/sh\n# daily-task launcher\n")
+        BIN.exists() and not BIN.read_bytes().startswith(b"#!/bin/sh\n# daily-task launcher\n")
     ):
         parser.error(f"Existing command: {BIN}. Back it up first.")
     STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -131,6 +126,7 @@ def main():
     os.replace(f.name, BIN)
     if args.schedule:
         schedule()
+        schedule(alarms=True)
     print("Installed:", BIN)
 
 

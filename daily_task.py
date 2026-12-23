@@ -83,6 +83,39 @@ class Item:
     repeat: str = ""
     planned: list = field(default_factory=list)
     through: str = ""
+    alarm: str = ""
+    alarm_since: str = ""
+    alarm_seen: str = ""
+
+    def set_alarm(self, value, now):
+        value = value.strip().lower()
+        if value in ("off", "关闭"):
+            self.alarm = self.alarm_since = ""
+            return
+        match = re.fullmatch(r"([01]?\d|2[0-3])[:：]?([0-5]\d)", value)
+        if not match:
+            raise ValueError("请输入闹铃时间，如 08:30、1830，或 off 关闭。")
+        self.alarm = f"{int(match[1]):02d}:{match[2]}"
+        self.alarm_since = now.strftime("%Y-%m-%d %H:%M")
+
+    def alarm_due(self, now):
+        if self.done or not self.alarm:
+            return False
+        target = datetime.combine(now.date(), datetime.strptime(self.alarm, "%H:%M").time())
+        stamp = target.strftime("%Y-%m-%d %H:%M")
+        return (
+            self.alarm_seen != stamp
+            and stamp >= self.alarm_since
+            and timedelta(0) <= now - target < timedelta(minutes=5)
+        )
+
+    def audible(self, key, parent):
+        return (
+            self.state in ("running", "ready")
+            and not self.checked(key)
+            and (not self.repeat or self.scheduled(key))
+            and (not parent or parent.state in ("running", "ready"))
+        )
 
     def scheduled(self, key=None):
         return (key or date.today().isoformat()) in self.planned
@@ -164,6 +197,10 @@ class Item:
         return self.state == "done"
 
     def detail(self):
+        alarm = f"⏰ {self.alarm}" if self.alarm and not self.done else ""
+        return " · ".join(filter(None, [self.status_detail(), alarm]))
+
+    def status_detail(self):
         if self.repeat:
             status = (
                 "已结束"
@@ -346,6 +383,8 @@ def update(
     long_term=False,
     parent=0,
     repeat="",
+    alarm="",
+    tick=None,
 ):
     state = state or root / ".task-state"
     state.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -361,6 +400,8 @@ def update(
         db.execute("CREATE TABLE IF NOT EXISTS events(id INTEGER, time TEXT, note TEXT)")
         old = dict(db.execute("SELECT id,data FROM tasks ORDER BY id"))
         items = {n: Item(**json.loads(data)) for n, data in old.items()}
+        if tick is not None and not any(t.alarm_due(tick) for t in items.values()):
+            return {}
         previous = read_day(path)
         text = (previous or b"").decode()
         stamp = key + datetime.now().strftime(" %H:%M")
@@ -409,7 +450,7 @@ def update(
             if not raw or b"<!-- daily-" not in raw:
                 continue
             for m in BOX.finditer(raw.decode()):
-                tick, title, kind, num = m.groups()
+                mark, title, kind, num = m.groups()
                 n = int(num)
                 if kind == "habit":
                     t = items.get(n)
@@ -418,12 +459,12 @@ def update(
                     if day.stem >= t.last_day and title.strip():
                         t.title = title.strip()
                         t.last_day = day.stem
-                    if tick != " " and not t.checked(day.stem):
+                    if mark != " " and not t.checked(day.stem):
                         checkin(n, day.stem)
                     continue
                 if kind == "check":
                     t = items.get(n)
-                    if tick != " " and t and t.state == "blocked" and t.due and t.due <= day.stem:
+                    if mark != " " and t and t.state == "blocked" and t.due and t.due <= day.stem:
                         t.due = ""
                         log(n, "已跟进，仍阻塞")
                     continue
@@ -436,7 +477,7 @@ def update(
                 if day.stem >= t.last_day and title.strip():
                     t.title = title.strip()
                     t.last_day = day.stem
-                if tick != " " and not t.done:
+                if mark != " " and not t.done:
                     if kind == "progress" or t.long_term:
                         advance(n, day.stem)
                     else:
@@ -468,6 +509,10 @@ def update(
                 n = max(items, default=0) + 1
                 items[n] = Item(title, key, long_term=long_term, parent=parent, repeat=repeat)
                 log(n, "创建 " + title)
+            if alarm:
+                target = existing if existing is not None else n
+                get(target).set_alarm(alarm, datetime.now())
+                log(target, "闹铃 " + (get(target).alarm or "已关"))
         finished = set()
         for n in complete:
             if not get(n).done:
@@ -491,7 +536,10 @@ def update(
             t = get(number)
             if t.done:
                 raise ValueError("任务已完成。")
-            if action == "stop":
+            if action == "alarm":
+                t.set_alarm(value, datetime.now())
+                log(number, "闹铃 " + (t.alarm or "已关"))
+            elif action == "stop":
                 if not t.repeat:
                     raise ValueError("stop 只用于永久结束打卡。")
                 change(number, "done")
@@ -566,16 +614,23 @@ def update(
                 or (action == "edit" and n == number)
             ):
                 t.last_day = key
+        claimed = {}
         for n, t in items.items():
             if t.repeat:
                 t.plan(today, items.get(t.parent))
+            if tick is not None and t.alarm_due(tick):
+                # Claim in the same transaction as Markdown import. Skipped
+                # occurrences cannot fire later when the task resumes.
+                t.alarm_seen = key + " " + t.alarm
+                if t.audible(key, items.get(t.parent)):
+                    claimed[n] = t
             data = json.dumps(vars(t), ensure_ascii=False)
             if data != old.get(n):
                 db.execute("INSERT OR REPLACE INTO tasks VALUES(?,?)", (n, data))
         result = render(text, items, key, finished)
         if result != text:
             save(path, previous, result)
-        return items
+        return claimed if tick is not None else items
 
 
 def sync(**kwargs):
@@ -664,7 +719,11 @@ def main():
     kind.add_argument("-l", "--long", dest="long_term", action="store_true", help="新建长期任务")
     kind.add_argument("-p", "--parent", type=int, metavar="编号", help="指定长期父任务")
     add.add_argument("-r", "--repeat", default="", help="打卡：每天、工作日或周一三五，可搭配 -p")
+    add.add_argument("--alarm", default="", metavar="HH:MM", help="在任务可执行的日子提醒")
     add.add_argument("title", nargs="*", metavar="标题")
+    p = sub.add_parser("alarm", help="设置闹铃：task alarm 1 08:30；off 关闭")
+    p.add_argument("number", type=int)
+    p.add_argument("value", metavar="HH:MM|off")
     p = sub.add_parser("repeat", help="把普通任务改为打卡或修改重复规则")
     p.add_argument("number", type=int)
     p.add_argument("value", metavar="规则")
@@ -719,7 +778,11 @@ def main():
             if parent is not None and parent <= 0:
                 raise ValueError("父任务编号必须是正整数。")
             items = sync(
-                add=title, parent=parent or 0, long_term=args["long_term"], repeat=args["repeat"]
+                add=title,
+                parent=parent or 0,
+                long_term=args["long_term"],
+                repeat=args["repeat"],
+                alarm=args["alarm"],
             )
             print(
                 next(

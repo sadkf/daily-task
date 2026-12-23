@@ -5,12 +5,12 @@ struct Entry: Decodable, Identifiable {
     let id, parent, days: Int
     let title, status, label, detail, since: String
     let project, today, scheduled: Bool
-    let rule, stats, summary: String
+    let rule, stats, summary, alarm: String
     let week: [String]
     var habit: Bool { !rule.isEmpty }
     var canTick: Bool { !done && (!habit || scheduled) && (!(habit || project) || !today) }
     var tickTitle: String { habit ? (today ? "已打卡" : "今日打卡") : project ? (today ? "今天已推进" : "今日打卡") : "完成" }
-    var caption: String { habit ? detail : label + (project ? " · 长期" : "") + (today ? " · 今日已推进" : "") }
+    var caption: String { habit ? detail : label + (project ? " · 长期" : "") + (today ? " · 今日已推进" : "") + (alarm.isEmpty || done ? "" : " · ⏰ " + alarm) }
     let history: [String]
     var done: Bool { status == "done" }
     var color: Color {
@@ -43,6 +43,7 @@ func request(_ data: Data) throws -> Reply {
 
 enum Operation: String, Identifiable {
     case add = "新建任务", child = "添加子任务", progress = "记录推进", edit = "修改标题"
+    case alarm = "任务闹铃"
     case schedule = "打卡规则", stop = "结束打卡"
     case block = "等待外部条件", sleep = "休眠", wait = "等待其他任务", finish = "结束长期任务"
     var id: String { rawValue }
@@ -130,6 +131,12 @@ struct Editor: View {
             Text("点选星期，可多选。只在选定日期出现，漏打不累积。").font(.caption).foregroundStyle(.secondary)
         }
     }
+    @State private var enabled = false
+    @State private var alarmDate = Calendar.current.date(bySettingHour:9,minute:0,second:0,of:Date()) ?? Date()
+    var alarmTime: String {
+        let parts = Calendar.current.dateComponents([.hour,.minute],from:alarmDate)
+        return String(format:"%02d:%02d",parts.hour ?? 9,parts.minute ?? 0)
+    }
     @State private var date = "明天"
     @State private var custom = ""
     @State private var deps = Set<Int>()
@@ -138,8 +145,9 @@ struct Editor: View {
     func submit() {
         let n = target?.id ?? 0
         switch op {
-        case .add: model.send(["add":text, "long_term":kind == 1,"repeat":kind == 2 ? rule : ""])
-        case .child: model.send(["add":text, "parent":n,"repeat":kind == 2 ? rule : ""])
+        case .alarm: model.send(["action":"alarm", "number":n, "value":enabled ? alarmTime : "off"])
+        case .add: model.send(["add":text, "long_term":kind == 1,"repeat":kind == 2 ? rule : "", "alarm":enabled ? alarmTime : ""])
+        case .child: model.send(["add":text, "parent":n,"repeat":kind == 2 ? rule : "", "alarm":enabled ? alarmTime : ""])
         case .schedule: model.send(["action":"repeat", "number":n, "value":rule])
         case .stop: model.send(["action":"stop", "number":n])
         case .progress: model.send(["action":"progress", "number":n, "value":text])
@@ -165,6 +173,14 @@ struct Editor: View {
             if [.add,.child,.progress,.block,.edit].contains(op) {
                 TextField(op == .block ? "等待原因" : op == .progress ? "今天做了什么？可留空打卡" : "任务标题", text:$text)
                     .textFieldStyle(.roundedBorder).controlSize(.large).focused($typing)
+            }
+            if [.alarm,.add,.child].contains(op) {
+                HStack {
+                    Toggle("闹铃", isOn:$enabled).toggleStyle(.switch)
+                    Spacer()
+                    DatePicker("提醒时间",selection:$alarmDate,displayedComponents:.hourAndMinute).labelsHidden().disabled(!enabled)
+                }
+                if enabled { Text("仅在可执行的日子响铃。今天已经完成或打卡则跳过。").font(.caption).foregroundStyle(.secondary) }
             }
             if op == .sleep || op == .block {
                 Picker(op == .sleep ? "唤醒时间" : "跟进提醒", selection:$date) {
@@ -193,6 +209,11 @@ struct Editor: View {
         }.padding(26).frame(width:430).interactiveDismissDisabled(model.busy)
         .onAppear {
             typing = true
+            if op == .alarm {
+                enabled = true
+                let parts = (target?.alarm ?? "").split(separator:":").compactMap { Int($0) }
+                if parts.count == 2 { alarmDate = Calendar.current.date(bySettingHour:parts[0],minute:parts[1],second:0,of:Date()) ?? alarmDate }
+            }
             if op == .edit { text = target?.title ?? "" }
             if op == .block { date = "" }
             if op == .schedule, let t = target, t.habit { weekdays = Set(t.rule.compactMap(\.wholeNumberValue)) }
@@ -209,7 +230,12 @@ struct Detail: View {
                 HStack {
                     Label(t.label,systemImage:"circle.fill").font(.caption.bold()).foregroundStyle(t.color)
                     Text(t.habit ? "周期打卡" : t.project ? "长期 · 累计推进 \(t.days) 天" : "短期").foregroundStyle(.secondary)
-                    Spacer(); Text("#\(t.id)").monospacedDigit().foregroundStyle(.tertiary)
+                    Spacer()
+                    if !t.done {
+                        Button { m.present(.alarm) } label: { Image(systemName:t.alarm.isEmpty ? "bell" : "bell.fill") }
+                            .buttonStyle(.borderless).help("设置闹铃  ⌘T")
+                    }
+                    Text("#\(t.id)").monospacedDigit().foregroundStyle(.tertiary)
                 }
                 Text(t.title).font(.system(size:24,weight:.semibold)).textSelection(.enabled)
                 if !t.detail.isEmpty { Text(t.detail).foregroundStyle(t.color) }
@@ -243,6 +269,7 @@ struct Detail: View {
             if t.project || t.habit { Button("记录推进") { m.present(.progress) }.disabled(t.habit && !t.scheduled) }
             Button(t.status == "ready" ? "开始" : "回到待办") { m.act(t.status == "ready" ? "start" : "wake",t) }
             Menu("更多") {
+                Button("设置闹铃…") { m.present(.alarm) }
                 Button("修改标题") { m.present(.edit) }
                 Button("阻塞与跟进") { m.present(.block) }
                 Button("休眠") { m.present(.sleep) }
@@ -327,6 +354,7 @@ struct Dashboard: View {
             CommandMenu("任务") {
                 Group {
                     Button("完成 / 今日打卡") { if let t = m.current { m.tick(t) } }.keyboardShortcut(.return,modifiers:.command)
+                    Button("设置闹铃") { m.present(.alarm) }.keyboardShortcut("t")
                     Button("改名") { m.present(.edit) }.keyboardShortcut("e")
                     Button("阻塞") { m.present(.block) }.keyboardShortcut("b")
                     Button("休眠") { m.present(.sleep) }.keyboardShortcut("z",modifiers:[.command,.option])
