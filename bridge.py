@@ -6,16 +6,14 @@ import sys
 from contextlib import closing
 from datetime import date
 
-from daily_task import LABEL, STATE, sync
+from daily_task import LABEL, STATE, child_summary, sync
 
 
 def snapshot(request):
     items = sync(**request)
     with closing(sqlite3.connect(STATE / "tasks.db")) as db:
         history = {}
-        for n, time, note in db.execute(
-            "SELECT id,time,note FROM events ORDER BY rowid DESC"
-        ):
+        for n, time, note in db.execute("SELECT id,time,note FROM events ORDER BY rowid DESC"):
             history.setdefault(n, []).append(f"{time}   {note}")
     return [
         dict(
@@ -26,6 +24,13 @@ def snapshot(request):
             detail=t.detail(),
             parent=t.parent,
             project=t.long_term,
+            rule=t.repeat,
+            scheduled=t.scheduled(),
+            stats=t.stats() if t.repeat else "",
+            summary=child_summary([x for x in items.values() if x.parent == n])
+            if t.long_term
+            else "",
+            week=t.week() if t.repeat else [],
             since=t.since,
             today=date.today().isoformat() in t.progress,
             days=len(t.progress),

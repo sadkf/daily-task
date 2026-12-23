@@ -62,8 +62,8 @@ def build_app():
             CFBundleName="Daily Task",
             CFBundleIconFile="App",
             CFBundlePackageType="APPL",
-            CFBundleVersion="1",
-            CFBundleShortVersionString="1.0.0",
+            CFBundleVersion="2",
+            CFBundleShortVersionString="1.1.0",
             LSMinimumSystemVersion="14.0",
             NSHighResolutionCapable=True,
         )

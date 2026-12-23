@@ -18,9 +18,7 @@ class Daily(unittest.TestCase):
         return task.update(self.root, self.day + timedelta(days=offset), **kw)
 
     def file(self, offset=0):
-        return self.root / (self.day + timedelta(days=offset)).strftime(
-            "%Y/%m/%Y-%m-%d.md"
-        )
+        return self.root / (self.day + timedelta(days=offset)).strftime("%Y/%m/%Y-%m-%d.md")
 
     def test_roll(self):
         self.run_day()
@@ -33,9 +31,7 @@ class Daily(unittest.TestCase):
         self.assertEqual(first.count("- [ ]"), 2)
         self.run_day(1)
         self.assertEqual(first, self.file(1).read_text())
-        self.file(1).write_text(
-            first.replace("[ ] 写周报", "[X] 写周报").replace("买票", "买车票")
-        )
+        self.file(1).write_text(first.replace("[ ] 写周报", "[X] 写周报").replace("买票", "买车票"))
         self.run_day(4)
         self.assertNotIn("周报", self.file(4).read_text())
         self.assertIn("买车票", self.file(4).read_text())
@@ -189,6 +185,88 @@ class Daily(unittest.TestCase):
     def test_dates(self):
         self.assertEqual(task.deadline("下周一", self.day), "2027-01-04")
         self.assertEqual(task.deadline("3d", self.day), "2027-01-03")
+
+    def test_habit_mixed(self):
+        self.run_day(add="英语", long_term=True)
+        self.run_day(add="背词", parent=1, repeat="每天")
+        self.run_day(add="购书", parent=1)
+        self.file().write_text(self.file().read_text().replace("[ ]", "[x]"))
+        items = self.run_day(1)
+        self.assertEqual(items[1].progress, ["2026-12-31"])
+        self.assertTrue(items[3].done)
+        self.assertFalse(items[2].done)
+        self.assertEqual(items[2].progress, ["2026-12-31"])
+        self.assertIn("[ ] 背词", self.file(1).read_text())
+        self.assertNotIn("购书", self.file(1).read_text())
+        self.assertNotIn("[ ] 英语", self.file(1).read_text())
+        self.run_day(1, complete=[2, 2])
+        items = self.run_day(1, action="edit", number=2, value="记单词")
+        self.assertIn("[x] 记单词", self.file(1).read_text())
+        self.assertEqual(len(items[2].progress), 2)
+        self.assertEqual(len(items[1].progress), 2)
+        self.assertEqual(self.run_day(1)[2].title, "记单词")
+        self.assertIn("连续 2 次", items[2].stats("2027-01-01"))
+
+    def test_workdays_and_streak(self):
+        self.run_day(add="复盘", repeat="工作日")
+        self.run_day(complete=[1])
+        self.run_day(1, complete=[1])
+        self.run_day(2)
+        self.assertFalse(self.file(2).exists())
+        with self.assertRaises(ValueError):
+            self.run_day(3, complete=[1])
+        t = self.run_day(4)[1]
+        self.assertIn("连续 2 次", t.stats("2027-01-04"))
+        t = self.run_day(5, complete=[1])[1]
+        self.assertEqual(t.stats("2027-01-05"), "连续 1 次 · 完成 3/4 · 75%")
+        self.assertEqual(self.file(5).read_text().count("复盘"), 1)
+
+    def test_pause_and_end(self):
+        self.run_day(add="项目", long_term=True)
+        self.run_day(add="练习", parent=1, repeat="每天")
+        self.run_day(complete=[2])
+        self.run_day(1, action="sleep", number=1, value="3d")
+        self.run_day(2)
+        self.assertFalse(self.file(2).exists())
+        t = self.run_day(5)[2]
+        self.assertEqual(t.planned, ["2026-12-31", "2027-01-04", "2027-01-05"])
+        self.run_day(5, action="block", number=1, value="休假")
+        self.assertNotIn("练习", self.file(5).read_text())
+        with self.assertRaises(ValueError):
+            self.run_day(6, complete=[2])
+        self.run_day(8, action="wake", number=1)
+        self.assertIn("练习", self.file(8).read_text())
+        items = self.run_day(8, complete=[1])
+        self.assertTrue(items[2].done)
+        self.assertEqual(items[2].planned, ["2026-12-31", "2027-01-04"])
+        self.run_day(9)
+        self.assertFalse(self.file(9).exists())
+
+    def test_custom_days_and_stop(self):
+        self.run_day(add="跑步", repeat="周一、三、五")
+        self.assertFalse(self.file().exists())
+        t = self.run_day(6)[1]
+        self.assertEqual(t.planned, ["2027-01-01", "2027-01-04", "2027-01-06"])
+        self.assertEqual(self.file(6).read_text().count("跑步"), 1)
+        self.run_day(6, complete=[1])
+        self.run_day(6, action="stop", number=1)
+        self.run_day(8)
+        self.assertFalse(self.file(8).exists())
+        self.assertIn("[x] 跑步", self.file(6).read_text())
+        for rule in ["每小时", "8", "周", "-1"]:
+            with self.assertRaises(ValueError):
+                self.run_day(8, add="无效", repeat=rule)
+
+    def test_convert_and_reschedule(self):
+        self.run_day(add="阅读")
+        self.run_day(2, action="repeat", number=1, value="每天")
+        t = self.run_day(2, complete=[1])[1]
+        self.assertEqual(t.planned, ["2027-01-02"])
+        t = self.run_day(2, action="repeat", number=1, value="周一")[1]
+        self.assertEqual(t.progress, ["2027-01-02"])
+        self.run_day(3)
+        self.assertFalse(self.file(3).exists())
+        self.assertEqual(self.run_day(4)[1].planned, ["2027-01-02", "2027-01-04"])
 
     def test_race(self):
         self.run_day(add="A")
